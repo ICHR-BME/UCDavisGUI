@@ -137,21 +137,28 @@ def _with_detection(printers: list[dict], detection) -> list[dict]:
 
 def create_app(registry, runs_dir: pathlib.Path,
                frontend_dist: pathlib.Path | None = None,
-               detection=None, queue=None) -> FastAPI:
+               detection=None, queue=None,
+               finished_inspection=None) -> FastAPI:
     """`registry` is anything with summaries() -> list[dict], get(serial),
     add(...), remove(serial) (PrinterRegistry, or a test fake). `queue` is
     anything with add(serial, job), remove(serial, id) -> bool,
     reorder(serial, ids), get(serial) -> list, totals(serial) -> dict
     (PrintQueue, or a test fake); None disables the queue routes entirely,
-    same "None means inert" convention as `detection`."""
+    same "None means inert" convention as `detection`.
+    `finished_inspection`, when provided, watches printer state transitions and
+    writes file-based jobs for the separate zero-shot worker."""
 
     @asynccontextmanager
     async def lifespan(_app):
         if detection is not None:
             detection.start()
+        if finished_inspection is not None:
+            finished_inspection.start()
         try:
             yield
         finally:
+            if finished_inspection is not None:
+                finished_inspection.stop()
             if detection is not None:
                 detection.stop()
 

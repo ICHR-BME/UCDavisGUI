@@ -15,6 +15,8 @@ import uvicorn
 
 from .detection import (DEFAULT_INTERVAL_S, DetectionCoordinator,
                         DetectorSupervisor, MockDetectorRunner)
+from .finished_inspection import (DEFAULT_PROMPT,
+                                  FinishedInspectionCoordinator)
 from .main import create_app
 from .printer import MockPrinter, PrinterService
 from .queue import MemoryQueueStore, PrintQueue, QueueStore
@@ -84,6 +86,26 @@ def main() -> int:
     p.add_argument("--detect-interval", type=float, default=DEFAULT_INTERVAL_S,
                    help="seconds between detector captures (default: "
                         "%(default)s)")
+    p.add_argument(
+        "--inspection-part",
+        default=None,
+        help="enable finished-print zero-shot job creation and use this "
+             "reference-folder name for every print in this integration step")
+    p.add_argument(
+        "--inspection-prompt",
+        default=DEFAULT_PROMPT,
+        help="Grounding DINO text prompt written into each inspection job")
+    p.add_argument(
+        "--inspection-settle",
+        type=float,
+        default=3.0,
+        help="seconds to wait after FINISH before copying the newest capture "
+             "frame (default: %(default)s)")
+    p.add_argument(
+        "--inspection-jobs-dir",
+        type=pathlib.Path,
+        default=None,
+        help="worker job directory (default: <runs-dir>/_inspection/jobs)")
     a = p.parse_args()
 
     logging.basicConfig(
@@ -127,8 +149,33 @@ def main() -> int:
         else QueueStore(runs_dir.parent / "queues.json")
     queue = PrintQueue(queue_store)
 
+    # Step 6 integration boundary: UCDavisGUI only creates a file-based job.
+    # The separate zero-shot repository owns Grounding DINO, SAM, DINOv2,
+    # FAISS, and result.json. Keeping those models out of this process preserves
+    # the server's existing camera/process isolation and quick startup.
+    finished_inspection = None
+    if a.inspection_part is not None:
+        jobs_dir = a.inspection_jobs_dir or (
+            runs_dir / "_inspection" / "jobs")
+        finished_inspection = FinishedInspectionCoordinator(
+            registry,
+            runs_dir,
+            jobs_dir=jobs_dir,
+            expected_part=a.inspection_part,
+            prompt=a.inspection_prompt,
+            settle_s=a.inspection_settle,
+        )
+        log.info("finished-print inspection jobs enabled at %s", jobs_dir)
+
     dist = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "dist"
-    app = create_app(registry, runs_dir, dist, detection=coordinator, queue=queue)
+    app = create_app(
+        registry,
+        runs_dir,
+        dist,
+        detection=coordinator,
+        queue=queue,
+        finished_inspection=finished_inspection,
+    )
     # uvicorn re-raises the signal it caught using whatever handler was
     # installed beforehand. SIGBREAK's OS default kills the process outright
     # (skipping `finally`), so map it to KeyboardInterrupt like SIGINT gets.
