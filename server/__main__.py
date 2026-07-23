@@ -88,6 +88,11 @@ def main() -> int:
     p.add_argument("--runs-dir", type=pathlib.Path, default=None,
                    help="capture output dir (default runs/, or runs-mock/ "
                         "with --mock)")
+    p.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="address to bind the web server to; use 0.0.0.0 for LAN access "
+             "(default: %(default)s)")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--detect-interval", type=float, default=DEFAULT_INTERVAL_S,
                    help="seconds between detector captures (default: "
@@ -218,7 +223,7 @@ def main() -> int:
     if supabase_sync is not None:
         supabase_sync.start()
     try:
-        uvicorn.run(app, host="127.0.0.1", port=a.port)
+        uvicorn.run(app, host=a.host, port=a.port)
     finally:
         if supabase_sync is not None:
             supabase_sync.stop()
