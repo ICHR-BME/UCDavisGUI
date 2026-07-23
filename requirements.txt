@@ -6,6 +6,9 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 # multipart form parsing -- required by the SD upload route (POST .../files)
 python-multipart>=0.0.9
+# Supabase traceability backend
+supabase>=2.0,<3
+python-dotenv>=1.0
 
 # training (failure-detection classifier)
 # torch/torchvision need a CUDA build for GPU training:

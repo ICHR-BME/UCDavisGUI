@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import pathlib
 import signal
 
 import uvicorn
+from dotenv import load_dotenv
 
 from .detection import (DEFAULT_INTERVAL_S, DetectionCoordinator,
                         DetectorSupervisor, MockDetectorRunner)
@@ -22,6 +24,7 @@ from .printer import MockPrinter, PrinterService
 from .queue import MemoryQueueStore, PrintQueue, QueueStore
 from .registry import PrinterRegistry
 from .store import MemoryStore, PrinterStore
+from .supabase_sync import (SupabaseGateway, SupabaseSyncCoordinator)
 
 log = logging.getLogger("server.__main__")
 
@@ -70,6 +73,9 @@ def mock_factory(runs_dir: pathlib.Path):
 
 
 def main() -> int:
+    # Local secrets belong in .env (already gitignored), not in source or argv.
+    load_dotenv()
+
     p = argparse.ArgumentParser(
         prog="python -m server",
         description="Dashboard backend for the bambu_monitor rig.")
@@ -106,6 +112,14 @@ def main() -> int:
         type=pathlib.Path,
         default=None,
         help="worker job directory (default: <runs-dir>/_inspection/jobs)")
+    p.add_argument(
+        "--supabase-table",
+        default=os.environ.get("SUPABASE_TABLE", "inspection_records"),
+        help="Supabase traceability table (default: %(default)s)")
+    p.add_argument(
+        "--supabase-bucket",
+        default=os.environ.get("SUPABASE_BUCKET", "inspection-images"),
+        help="private Supabase Storage bucket (default: %(default)s)")
     a = p.parse_args()
 
     logging.basicConfig(
@@ -153,10 +167,10 @@ def main() -> int:
     # The separate zero-shot repository owns Grounding DINO, SAM, DINOv2,
     # FAISS, and result.json. Keeping those models out of this process preserves
     # the server's existing camera/process isolation and quick startup.
+    jobs_dir = a.inspection_jobs_dir or (
+        runs_dir / "_inspection" / "jobs")
     finished_inspection = None
     if a.inspection_part is not None:
-        jobs_dir = a.inspection_jobs_dir or (
-            runs_dir / "_inspection" / "jobs")
         finished_inspection = FinishedInspectionCoordinator(
             registry,
             runs_dir,
@@ -166,6 +180,26 @@ def main() -> int:
             settle_s=a.inspection_settle,
         )
         log.info("finished-print inspection jobs enabled at %s", jobs_dir)
+
+    # Supabase is enabled only when both backend credentials are present.
+    # A single missing variable is treated as a configuration error rather
+    # than silently dropping traceability records.
+    supabase_sync = None
+    supabase_url = os.environ.get("SUPABASE_URL", "").strip()
+    supabase_key = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
+    if bool(supabase_url) != bool(supabase_key):
+        p.error("SUPABASE_URL and SUPABASE_SECRET_KEY must be set together")
+    if supabase_url and supabase_key:
+        gateway = SupabaseGateway.from_env(
+            table=a.supabase_table,
+            bucket=a.supabase_bucket,
+        )
+        supabase_sync = SupabaseSyncCoordinator(jobs_dir, gateway)
+        log.info(
+            "Supabase traceability enabled: table=%s bucket=%s",
+            a.supabase_table,
+            a.supabase_bucket,
+        )
 
     dist = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "dist"
     app = create_app(
@@ -181,9 +215,13 @@ def main() -> int:
     # (skipping `finally`), so map it to KeyboardInterrupt like SIGINT gets.
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    if supabase_sync is not None:
+        supabase_sync.start()
     try:
         uvicorn.run(app, host="127.0.0.1", port=a.port)
     finally:
+        if supabase_sync is not None:
+            supabase_sync.stop()
         registry.stop_all()
     return 0
 
