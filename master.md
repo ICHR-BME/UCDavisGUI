@@ -8,6 +8,8 @@ existing specialist docs rather than restating them.
 | `README.md` | Quick start, the data-collection scripts (`capture.py`, `check_registration.py`, `probe_gcode.py`), and the research framing + exit criterion |
 | `CONNECTION.md` | Verified LAN/MQTT connection parameters (A1 and A1 mini), TLS specifics, prerequisites, troubleshooting |
 | `FAILURE_DETECTOR_REPORT.md` | YOLO training run, test metrics, webcam-resolution robustness study, and §8 the A1-camera domain adaptation |
+| `STEP6_FINISHED_INSPECTION_README.md` | Fork extension: finished-print state transition and file-based zero-shot inspection jobs |
+| `STEP7_SUPABASE_SYNC_README.md` | Fork extension: retryable upload of inspection records and images to Supabase |
 | `docs/superpowers/` | Per-feature design specs and implementation plans — **historical records, not maintained**. [Index + what's stale in them](docs/superpowers/README.md) |
 | `FRONTEND-STACK-GUIDE.md` | ⚠ describes a *different* project (VERA/HORUS) whose conventions `frontend/` copied. Read for conventions, not facts |
 
@@ -1253,3 +1255,209 @@ A USB webcam at 30–70° puts the model back in its training domain for near-ze
 effort — `camera_source: webcam` is already built and tested, and the resolution
 study says a cheap sensor is fine. Synthetic data is the right answer only when
 the built-in camera is a hard constraint.
+
+---
+
+## 12. Fork extension: finished-print zero-shot inspection and traceability
+
+> **Scope.** This section documents work in the `ICHR-BME/UCDavisGUI` fork.
+> It is not part of Adrian's upstream `main` unless explicitly merged there.
+> The current integration branch is `integration/a1-camera-step9`.
+
+### 12.1 Purpose and repository boundary
+
+The extension adds a second, post-print inspection path alongside the existing
+YOLO failure detector. The two paths solve different problems:
+
+- `detect.py` + YOLO watches a print while it is running and can feed the
+  auto-stop state machine.
+- Finished-print inspection waits for a terminal print transition, captures a
+  final image, compares the visible part with an approved reference, and writes
+  a traceability record.
+
+The zero-shot models and worker live in a separate repository,
+`ICHR-BME/zero-shot-robotic-pipeline`, branch
+`integration/headless-worker-step5`. UCDavisGUI and the worker communicate only
+through job directories; neither process imports the other repository.
+
+```text
+UCDavisGUI
+  RUNNING/PREPARE -> FINISH
+           |
+           v
+runs/_inspection/jobs/<inspection-id>/
+  request.json
+  source.jpg
+           |
+           v
+zero-shot inspection worker
+  result.json
+  mask.png
+  annotated.jpg
+           |
+           v
+UCDavisGUI Supabase synchronizer
+  database row + private Storage objects
+```
+
+### 12.2 Files added by the fork
+
+| File | Responsibility |
+|---|---|
+| `server/finished_inspection.py` | Watches printer state, applies the settle delay, chooses a source image, and creates an atomic inspection job |
+| `server/supabase_sync.py` | Retries completed jobs, uploads images, upserts one traceability row per `inspection_id`, and writes `supabase_sync.json` |
+| `server/tests/test_finished_inspection.py` | State-transition, job-contract, and failure-path coverage |
+| `server/tests/test_supabase_sync.py` | Mapping, idempotency, upload, retry, and path-safety coverage |
+| `STEP6_FINISHED_INSPECTION_README.md` | Finished-inspection integration notes |
+| `STEP7_SUPABASE_SYNC_README.md` | Supabase schema, environment, and retry notes |
+
+`server/__main__.py` also accepts `--host`, so the dashboard can bind to a LAN
+interface when explicitly started with `--host 0.0.0.0`. The default remains a
+loopback-only bind.
+
+### 12.3 Inspection job contract
+
+A job is a directory whose name equals its `inspection_id`. UCDavisGUI first
+writes the image, then publishes `request.json` last so the worker never sees a
+half-created request.
+
+```text
+runs/_inspection/jobs/<inspection-id>/
+  request.json              # producer: UCDavisGUI
+  source.jpg                # producer: UCDavisGUI
+  result.json               # producer: zero-shot worker
+  mask.png                  # producer: zero-shot worker, when segmented
+  annotated.jpg             # producer: zero-shot worker, when available
+  supabase_sync.json        # producer: UCDavisGUI synchronizer
+```
+
+The current decision rules are provisional:
+
+- `distance <= quality_threshold` -> `APPROVED`
+- `quality_threshold < distance <= identity_threshold` -> `REJECTED`
+- `distance > identity_threshold` -> `UNKNOWN`
+
+The current defaults (`750` and `1000`) are engineering placeholders, not
+validated production limits. They must be replaced by distributions measured
+from repeated good parts and known defects under the final camera setup.
+
+### 12.4 Supabase traceability
+
+The synchronizer is enabled only when the backend has both `SUPABASE_URL` and
+`SUPABASE_SECRET_KEY`. The secret belongs in `.env` or the process environment,
+never in React, Git, screenshots, or terminal transcripts.
+
+The verified deployment uses:
+
+- table: `inspection_records`
+- private Storage bucket: `Inspection-Images`
+- `inspection_id` as the database primary key and Storage folder name
+
+Upsert semantics make retries idempotent. Local job files remain the durable
+source of truth; a failed network write produces `PENDING_RETRY` rather than
+deleting the result. Mock `FINISH` jobs have been processed end to end and
+synchronized successfully.
+
+### 12.5 A1 built-in camera verification (2026-07-24)
+
+A physical Bambu Lab A1 was reached through a Windows mobile hotspot. TCP ports
+6000 (camera), 8883 (MQTT), and 990 (FTPS) were reachable. The existing
+`detect.py::BambuCameraSource` authenticated and captured decoded JPEG frames at
+**1536x1080**.
+
+A five-frame burst returned three usable frames; two reads timed out and were
+skipped. This confirms that post-print capture must tolerate intermittent frame
+loss and select from the successful frames rather than require every requested
+frame. Variance of the Laplacian was used only to choose the sharpest frame
+within that burst.
+
+The full camera frame contained too much room and printer background for a
+broad Grounding DINO prompt. A fixed crop was therefore selected for the first
+physical setup:
+
+```json
+{
+  "x": 0.23177083333333334,
+  "y": 0.38425925925925924,
+  "width": 0.6627604166666666,
+  "height": 0.387037037037037
+}
+```
+
+Those values are **provisional and setup-specific**. They describe the camera
+image after the printer and surrounding scene were repositioned; they are not a
+general A1 ROI and must be re-enrolled after moving the printer, camera view, or
+expected plate position.
+
+The cropped golden candidate was registered under
+`a1-test-part-v1/golden_001.jpg`. With the prompt
+`Square like structure 3D printed green.`, Grounding DINO + SAM produced a mask
+covering the intended object. Comparing the golden image against itself returned
+`APPROVED`, `segmentation_found: true`, and distance `0.0`. That self-check proves
+model loading, segmentation, reference registration, embedding, nearest-neighbor
+lookup, and decision serialization; it does **not** measure physical
+repeatability or defect-detection performance.
+
+### 12.6 What is automatic today, and what is not
+
+Verified automatic path:
+
+```text
+mock FINISH transition
+  -> inspection job
+  -> zero-shot worker result
+  -> Supabase row and private images
+```
+
+Verified physical building blocks:
+
+```text
+A1 camera authentication
+  -> burst capture with dropped-frame tolerance
+  -> sharpest-frame selection
+  -> fixed ROI crop
+  -> correct golden-reference segmentation
+```
+
+Still manual or incomplete:
+
+1. `FinishedInspectionCoordinator` does not yet request a fresh A1 camera burst
+   at `FINISH`; its original path selects an existing capture-run frame.
+2. Golden-reference approval and ROI selection are manual.
+3. Automatic part/reference selection by `.gcode.3mf` hash is not implemented.
+4. A second physical copy has not yet been compared with the golden sample.
+5. The thresholds have not been calibrated from a physical dataset.
+6. The A1 camera can miss individual reads, so the final capture agent needs
+   bounded retries, a minimum-success count, and a clear failure result.
+
+### 12.7 Next physical acceptance test
+
+Use the exact same sliced `.gcode.3mf`, plate position, orientation, filament,
+and lighting as the approved reference.
+
+1. Print a second copy and leave it on the plate after `FINISH`.
+2. Wait for the bed and toolhead to settle.
+3. Capture a tolerant burst from the A1 camera and keep the sharpest successful
+   frame.
+4. Apply the saved normalized ROI.
+5. Submit the crop as `source.jpg` in a real inspection job.
+6. Verify that the new mask covers the same object and that the distance is
+   non-zero but within the observed good-part distribution.
+7. Confirm `result.json`, `supabase_sync.json`, the `inspection_records` row,
+   and the three private Storage images.
+
+Only after several successful copies and deliberately defective samples should
+quality and identity thresholds be treated as meaningful.
+
+### 12.8 Operational cautions
+
+- The A1 LAN access code is a secret. Rotate it after accidental disclosure.
+- Only one process should own the A1 camera stream during a test; close Bambu
+  Studio/Handy live view and stop `detect.py` before a separate capture.
+- Do not commit `.env`, `printers.json`, `runs/`, reference photos containing
+  sensitive surroundings, model checkpoints, or generated inspection jobs.
+- A fixed ROI improves repeatability but cannot detect defects outside the
+  visible crop or on hidden faces of the part.
+- A self-comparison distance of zero is a wiring check, never a validation
+  metric.
+
